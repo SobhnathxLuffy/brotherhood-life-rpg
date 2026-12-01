@@ -207,28 +207,29 @@ function KoStatus({ state }: { state: GameState }) {
 
 const LADDER = [
   {
-    title: 'CAUGHT',
+    title: 'CAUGHT — REAL LOSS',
     body: (
       <>
-        Cheater loses up to <span className="num text-crimson">30 XP</span> (floor <span className="num text-crimson">-{SNITCH.DAILY_XP_FLOOR}</span>), you gain{' '}
-        <span className="num text-umang">+{SNITCH.REWARD_XP}</span>
+        Full <span className="num text-crimson">-30 XP</span> stolen AND <span className="num text-crimson">-30 vault minutes</span> × their rate — the vault goes into{' '}
+        <span className="num text-crimson">DEBT</span> (no fun until repaid). You bank <span className="num text-umang">+{SNITCH.REWARD_XP} XP</span>.
       </>
     ),
   },
   {
-    title: 'TOMORROW: LOCKDOWN',
+    title: 'AT THE FLOOR — LOCKDOWN',
     body: (
       <>
-        Already at <span className="num">-{SNITCH.DAILY_XP_FLOOR}</span> and cheats again → tomorrow: Entertainment Lockdown +{' '}
-        <span className="num text-gold">0.5x XP</span>
+        A catch that lands on <span className="num">{SNITCH.DAILY_XP_FLOOR}</span> XP → next day(s): Entertainment Lockdown +{' '}
+        <span className="num text-gold">0.5x XP</span>. Repeat catches the same day STACK lockdown days (max{' '}
+        <span className="num">{SNITCH.MAX_LOCKDOWN_STACK}</span>).
       </>
     ),
   },
   {
-    title: 'WEEK FORFEITED',
+    title: 'CHEAT ON LOCKDOWN — FORFEIT',
     body: (
       <>
-        Cheats ON lockdown day → weekly PvP forfeited + Boss heals <span className="num text-crimson">+140 HP</span>
+        Cheats ON lockdown day → weekly PvP forfeited + Boss heals <span className="num text-crimson">+140 HP</span> + vault toll + sentence extended.
       </>
     ),
   },
@@ -253,10 +254,14 @@ function SnitchTribunal({ state }: { state: GameState }) {
   async function execute() {
     setBusy(true)
     try {
-      const res = await apiPost<{ ok: boolean; tier?: number }>('/api/snitch', { target, violation, note: note.trim() })
+      const res = await apiPost<{ ok: boolean; tier?: number; loss?: number; vaultToll?: number; locked?: number }>('/api/snitch', { target, violation, note: note.trim() })
       await qc.invalidateQueries({ queryKey: ['game-state'] })
       const tierLine =
-        res.tier === 2 ? 'LOCKDOWN CHEAT DETECTED — WEEK FORFEITED, BOSS HEALS' : res.tier === 1 ? 'TOMORROW: ENTERTAINMENT LOCKDOWN' : 'XP STOLEN'
+        res.tier === 2
+          ? `LOCKDOWN CHEAT — WEEK FORFEITED, BOSS HEALS, SENTENCE +${res.locked ?? 0}d`
+          : res.tier === 1
+            ? `FLOOR HIT — -${res.loss ?? 0} XP, VAULT -${res.vaultToll ?? 0}m, LOCKDOWN ×${res.locked ?? 0}d`
+            : `-${res.loss ?? 0} XP STOLEN + VAULT -${res.vaultToll ?? 0}m`
       toast.success(`Snitch executed (+${SNITCH.REWARD_XP} XP) — ${tierLine}`)
       setOpen(false)
       setNote('')
@@ -312,8 +317,8 @@ function SnitchTribunal({ state }: { state: GameState }) {
       </div>
 
       <p className="mt-3 text-[11px] leading-relaxed text-muted-foreground">
-        <span className="num text-umang">+{SNITCH.REWARD_XP}</span> for you per catch; <span className="num">{SNITCH.COOLDOWN_MINUTES}</span>-min cooldown, max{' '}
-        <span className="num">{SNITCH.MAX_PER_CATCHER_PER_DAY}</span>/day.
+        <span className="num text-umang">+{SNITCH.REWARD_XP}</span> XP + their vault time, per catch; <span className="num">{SNITCH.COOLDOWN_MINUTES}</span>-min
+        cooldown, max <span className="num">{SNITCH.MAX_PER_CATCHER_PER_DAY}</span>/day.
       </p>
 
       {/* Tribunal dialog */}
@@ -324,8 +329,8 @@ function SnitchTribunal({ state }: { state: GameState }) {
               <Gavel className="h-4 w-4" aria-hidden /> Snitch Tribunal — Verdict
             </DialogTitle>
             <DialogDescription className="text-xs text-muted-foreground">
-              The accused loses up to <span className="num">30 XP</span>; you bank <span className="num text-umang">+{SNITCH.REWARD_XP} XP</span> of entertainment
-              credit.
+              The accused loses <span className="num text-crimson">30 XP</span> + <span className="num text-crimson">30×rate vault minutes</span> (debt allowed);
+              you bank <span className="num text-umang">+{SNITCH.REWARD_XP} XP</span>.
             </DialogDescription>
           </DialogHeader>
 

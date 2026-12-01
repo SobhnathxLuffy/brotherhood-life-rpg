@@ -81,11 +81,22 @@ export function punishmentRemainingXp(netXp: number): number {
 export const SNITCH = {
   REWARD_XP: 30,
   DAILY_XP_FLOOR: -30,
+  // Every confirmed cheat ALSO burns entertainment minutes (this XP × the
+  // cheater's own vault rate). Unlike day XP the toll is NEVER floored — the
+  // vault goes into DEBT, and neither spending nor the stopwatch works until
+  // real XP refills the balance. This is what makes cheating cost something
+  // even when the day XP is already floored.
+  VAULT_TOLL_XP: 30,
+  // Repeat catches against the same cheater in one day each add a lockdown day
+  // when escalation fires (capped) — no cheap cheats once the day is floored.
+  MAX_LOCKDOWN_STACK: 3,
   COOLDOWN_MINUTES: 60,
   MAX_PER_CATCHER_PER_DAY: 5,
 }
 export function snitchStealLoss(currentNetXp: number): number {
-  // Cheater loses up to 30 XP, floored strictly at -30.
+  // Day-XP steal: full 30 while the day is positive, then floored at the agreed
+  // -30 daily minimum. The floor only caps the XP ledger — the vault toll and
+  // the lockdown escalation carry the rest of the punishment past the floor.
   return Math.max(0, Math.min(SNITCH.REWARD_XP, currentNetXp - SNITCH.DAILY_XP_FLOOR))
 }
 

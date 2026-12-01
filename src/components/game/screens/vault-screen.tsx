@@ -107,7 +107,7 @@ export function VaultScreen({ state }: { state: GameState }) {
 
         {negative ? (
           <p className="mt-2 text-xs font-bold uppercase tracking-[0.15em] text-crimson lockdown-flash">
-            Overspent — earn XP to recover
+            Vault DEBT — cheat tolls &amp; overspending land here. Earn XP to climb out
           </p>
         ) : (
           <p className="mt-2 text-[11px] text-muted-foreground">

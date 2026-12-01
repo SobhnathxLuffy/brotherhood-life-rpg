@@ -380,6 +380,43 @@ export async function checkBossDamage(dateStr: string, now: Date = new Date()) {
 
 // ============================ SNITCH STATE MACHINE ============================
 
+/**
+ * Lock the next `days` not-yet-locked days for `targetId`, starting at
+ * `fromDate` (tomorrow). Days already in lockdown are skipped (they are already
+ * being punished) and the walk looks at most a week ahead so it can never loop.
+ * Returns how many NEW lockdown days were applied.
+ */
+async function extendLockdown(targetId: PId, days: number, fromDate: string, now: Date): Promise<number> {
+  let locked = 0
+  let cursor = fromDate
+  for (let i = 0; i < days + 7 && locked < days; i++) {
+    const log = await getOrCreateLog(targetId, cursor, now)
+    if (!log.isLockdown) {
+      await db.dailyLog.update({ where: { id: log.id }, data: { isLockdown: true, xpMultiplier: R.LOCKDOWN_MULT } })
+      locked++
+    }
+    cursor = istDateOffset(1, istToUtc(cursor, 720))
+  }
+  return locked
+}
+
+/**
+ * The tribunal, v1.5 — every verdict carries REAL consequences:
+ *  • ALWAYS: vault toll — 30 XP-worth of the cheater's entertainment minutes
+ *    (× their own vault rate), floored at NOTHING. The vault goes into DEBT
+ *    and neither spending nor the stopwatch works until XP refills it.
+ *  • Tier 0 (day still positive): the FULL -30 XP is stolen into the catcher's
+ *    ledger — feeding weekly/total XP, HP and streak exactly like earned XP.
+ *  • Tier 1 (the catch lands at/past the -30 day floor, i.e. the day was ≤ 0):
+ *    floored XP steal + toll + the next 1..3 days go LOCKDOWN (0.5x XP, no
+ *    entertainment). Repeat catches the same day STACK lockdown days.
+ *  • Tier 2 (cheating DURING lockdown): PvP forfeit + boss heal + toll + the
+ *    lockdown sentence is EXTENDED.
+ * The day-XP floor stays exactly where the brothers agreed (-30); the missing
+ * bite lives in the vault debt and the lockdown stack instead — so a cheater
+ * at -29 pays for the next catch with entertainment debt + lockdown, never
+ * "just -1 XP".
+ */
 export async function reportSnitch(catcherId: PId, targetId: PId, violation: string, note: string, now: Date = new Date()) {
   const today = istDateStr(now)
 
@@ -400,40 +437,53 @@ export async function reportSnitch(catcherId: PId, targetId: PId, violation: str
   const targetLog = await getOrCreateLog(targetId, today, now)
   const tomorrow = istDateOffset(1, now)
   const violationLabel = R.VIOLATIONS.find((v) => v.id === violation)?.label || violation
-  const noteTxt = `${target.displayName} caught: ${violationLabel}${note ? ` — "${note}"` : ''}`
+  const evidence = note ? ` — "${note}"` : ''
 
-  // catcher reward (+30 XP → also vault)
-  await db.ledger.create({ data: { playerId: catcherId, logDate: today, weekId: week.id, deltaXp: R.SNITCH.REWARD_XP, eventType: 'SNITCH_GAIN', note: `Snitched on ${target.displayName}: ${violationLabel}` } })
+  // catcher reward (+30 XP → also vault) — unchanged
+  await db.ledger.create({ data: { playerId: catcherId, logDate: today, weekId: week.id, deltaXp: R.SNITCH.REWARD_XP, eventType: 'SNITCH_GAIN', note: `Snitched on ${target.displayName}: ${violationLabel}${evidence}` } })
   await db.player.update({ where: { id: catcherId }, data: { entBankMins: { increment: R.entMinutesEarned(R.SNITCH.REWARD_XP, catcher.entMultiplier) } } })
 
+  // THE universal consequence: every confirmed cheat burns the vault — 30 XP ×
+  // the cheater's own rate, allowed to go NEGATIVE with no floor. Debt means
+  // zero spending and no stopwatch until real XP climbs back out.
+  const vaultToll = R.entMinutesEarned(R.SNITCH.VAULT_TOLL_XP, target.entMultiplier)
+  const tollTxt = `vault toll -${vaultToll}m`
+  await db.player.update({ where: { id: targetId }, data: { entBankMins: { decrement: vaultToll } } })
+
+  // repeat catches against the same cheater TODAY stack the lockdown sentence
+  const priorCatches = await db.ledger.count({ where: { playerId: targetId, eventType: 'SNITCH_LOSS', logDate: today } })
+  const lockdownDays = Math.min(R.SNITCH.MAX_LOCKDOWN_STACK, priorCatches + 1)
+
   let tier: 0 | 1 | 2
+  let loss = 0
+  let locked = 0
   if (targetLog.isLockdown) {
-    // ===== Tier 2: cheating on a lockdown day → PvP forfeit + boss heals =====
+    // ===== Tier 2: cheating on a lockdown day → PvP forfeit + boss heals + sentence extended =====
     tier = 2
-    await db.ledger.create({ data: { playerId: targetId, logDate: today, weekId: week.id, deltaXp: 0, eventType: 'SNITCH_LOSS', note: `Tier 2 — cheated during LOCKDOWN. Weekly PvP forfeited, Boss heals +${R.BOSS.HIT_DMG} HP.` } })
+    locked = await extendLockdown(targetId, lockdownDays, tomorrow, now)
+    await db.ledger.create({ data: { playerId: targetId, logDate: today, weekId: week.id, deltaXp: 0, eventType: 'SNITCH_LOSS', note: `Tier 2 — cheated during LOCKDOWN. Weekly PvP forfeited, Boss heals +${R.BOSS.HIT_DMG} HP, ${tollTxt}, lockdown extended +${locked}d.` } })
     const healedHp = Math.min(week.bossMaxHp, week.bossCurrentHp + R.BOSS.HIT_DMG)
     await db.week.update({ where: { id: week.id }, data: { pvpForfeitedBy: targetId, bossCurrentHp: healedHp, bossDefeated: false } })
-    await emit({ kind: 'PVP', playerId: targetId, message: `${target.displayName} cheated on a LOCKDOWN day — weekly PvP forfeited! Boss healed +${R.BOSS.HIT_DMG} HP (${healedHp}/${week.bossMaxHp})` })
-  } else if (targetLog.netXp <= R.SNITCH.DAILY_XP_FLOOR) {
-    // ===== Tier 1: already at -30 XP → tomorrow is a Lockdown + half XP =====
-    tier = 1
-    const tomorrowLog = await getOrCreateLog(targetId, tomorrow, now)
-    if (!tomorrowLog.isLockdown) {
-      await db.dailyLog.update({ where: { id: tomorrowLog.id }, data: { isLockdown: true, xpMultiplier: R.LOCKDOWN_MULT } })
-    }
-    await db.ledger.create({ data: { playerId: targetId, logDate: today, weekId: week.id, deltaXp: 0, eventType: 'SNITCH_LOSS', note: `Tier 1 — already at -30 XP. Tomorrow: Entertainment Lockdown + 0.5x XP.` } })
-    await emit({ kind: 'SNITCH', playerId: targetId, message: `${target.displayName} is LOCKED DOWN tomorrow: 0.5x XP, no entertainment!` })
+    await emit({ kind: 'PVP', playerId: targetId, message: `${target.displayName} cheated on a LOCKDOWN day — PvP forfeited! Boss healed +${R.BOSS.HIT_DMG} HP, vault tolled -${vaultToll}m, lockdown extended +${locked}d` })
   } else {
-    // ===== Tier 0: standard steal — lose up to 30 XP, floored at -30 =====
-    tier = 0
-    const loss = R.snitchStealLoss(targetLog.netXp)
-    await db.ledger.create({ data: { playerId: targetId, logDate: today, weekId: week.id, deltaXp: -loss, eventType: 'SNITCH_LOSS', note: noteTxt } })
-    await emit({ kind: 'SNITCH', playerId: targetId, amount: -loss, message: `${catcher.displayName} snitched on ${target.displayName}! Stole +${R.SNITCH.REWARD_XP} XP — ${target.displayName} lost ${loss} XP!` })
+    loss = R.snitchStealLoss(targetLog.netXp)
+    if (targetLog.netXp <= 0) {
+      // ===== Tier 1: the catch lands on the -30 floor → lockdown escalates =====
+      tier = 1
+      locked = await extendLockdown(targetId, lockdownDays, tomorrow, now)
+      await db.ledger.create({ data: { playerId: targetId, logDate: today, weekId: week.id, deltaXp: -loss, eventType: 'SNITCH_LOSS', note: `Tier 1 — catch lands on the ${R.SNITCH.DAILY_XP_FLOOR} XP floor (day was ${targetLog.netXp}): -${loss} XP, ${tollTxt}, LOCKDOWN ${locked}d from tomorrow @ 0.5x XP.` } })
+      await emit({ kind: 'SNITCH', playerId: targetId, amount: -loss, message: `${catcher.displayName} caught ${target.displayName} AT THE FLOOR — -${loss} XP, vault toll -${vaultToll}m, LOCKDOWN ×${locked}d (0.5x XP, no entertainment)!` })
+    } else {
+      // ===== Tier 0: standard catch — FULL 30 XP steal + vault toll =====
+      tier = 0
+      await db.ledger.create({ data: { playerId: targetId, logDate: today, weekId: week.id, deltaXp: -loss, eventType: 'SNITCH_LOSS', note: `${target.displayName} caught: ${violationLabel}${evidence} — full -${loss} XP + ${tollTxt}.` } })
+      await emit({ kind: 'SNITCH', playerId: targetId, amount: -loss, message: `${catcher.displayName} snitched on ${target.displayName}! -${loss} XP AND -${vaultToll}m vault time!` })
+    }
   }
 
   await recomputeDaily(targetId, today)
   await recomputeDaily(catcherId, today)
-  return { tier }
+  return { tier, loss, vaultToll, locked }
 }
 
 // ============================ ENTERTAINMENT VAULT ============================
@@ -446,10 +496,13 @@ export async function spendEnt(playerId: string, mins: number, now: Date = new D
   const log = await getOrCreateLog(playerId, today, now)
   if (log.isLockdown) throw new GameError('LOCKDOWN ACTIVE — entertainment spending is disabled today.')
   const player = await db.player.findUniqueOrThrow({ where: { id: playerId } })
+  // Vault DEBT (a snitch toll or a watch drain pushing the balance below zero)
+  // hard-blocks spending — only real XP refills the vault.
+  if (player.entBankMins < 0) throw new GameError(`Vault in DEBT (${Math.ceil(player.entBankMins)}m) — no entertainment until you earn it back.`)
   // Manual spends are floored at the current balance — the vault may only go
   // negative through the live watch drain, never through a manual spend.
   mins = Math.min(mins, player.entBankMins)
-  if (mins <= 0) throw new GameError('Not enough minutes in the vault.')
+  if (mins <= 0) throw new GameError('Vault is empty — earn XP to refill it first.')
   const updated = await db.player.update({ where: { id: playerId }, data: { entBankMins: { decrement: mins } } })
   await emit({ kind: 'ENT', playerId, amount: -mins, message: `${player.displayName} spent ${mins}m of entertainment time (${Math.floor(updated.entBankMins)}m left)` })
   return updated
@@ -460,8 +513,11 @@ export async function startWatch(playerId: string, now: Date = new Date()) {
   if (open) throw new GameError('Watch session already running.')
   const log = await getOrCreateLog(playerId, istDateStr(now), now)
   if (log.isLockdown) throw new GameError('LOCKDOWN ACTIVE — the stopwatch is disabled today.')
+  const player = await db.player.findUniqueOrThrow({ where: { id: playerId } })
+  // vault debt (e.g. a snitch toll) hard-blocks new watch sessions
+  if (player.entBankMins < 0) throw new GameError(`Vault in DEBT (${Math.ceil(player.entBankMins)}m) — you can't start watching until it's repaid.`)
   await db.entSession.create({ data: { playerId, startedAt: now } })
-  await emit({ kind: 'ENT', playerId, message: `${(await db.player.findUniqueOrThrow({ where: { id: playerId } })).displayName} STARTED watching — vault draining live!` })
+  await emit({ kind: 'ENT', playerId, message: `${player.displayName} STARTED watching — vault draining live!` })
 }
 
 export async function stopWatch(playerId: string, now: Date = new Date()) {

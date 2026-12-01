@@ -15,7 +15,7 @@ export async function POST(req: NextRequest) {
     if (target === me) return NextResponse.json({ error: 'You cannot snitch on yourself.' }, { status: 400 })
     if (!violation) return NextResponse.json({ error: 'Pick a violation type.' }, { status: 400 })
     const result = await reportSnitch(me as PId, target as PId, String(violation), String(note || '').slice(0, 200))
-    return NextResponse.json({ ok: true, tier: result.tier })
+    return NextResponse.json({ ok: true, tier: result.tier, loss: result.loss, vaultToll: result.vaultToll, locked: result.locked })
   } catch (err) {
     if (err instanceof GameError) return NextResponse.json({ error: err.message }, { status: 400 })
     console.error(err)
